@@ -1,7 +1,7 @@
 // Uygulama dosyalarını telefonda saklar: çekmeyen yerde de açılır.
 // Kendi dosyalarımız önce internetten denenir (güncelleme hemen gelsin), olmazsa saklanan kopya kullanılır.
 // Sürümü sabit kitaplıklar (Firebase, barkod) bir kez indirilir, sonra hep saklanan kopya kullanılır.
-const CACHE = 'sayim-v1';
+const CACHE = 'sayim-v2';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'store.js', 'store-firebase.js', 'scanner.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png'];
 const LIBS = ['https://www.gstatic.com/firebasejs/', 'https://cdn.jsdelivr.net/npm/'];
 
@@ -16,6 +16,7 @@ self.addEventListener('fetch', e => {
   if (LIBS.some(p => req.url.startsWith(p))) {
     e.respondWith(caches.match(req).then(hit => hit || fetch(req).then(put)));
   } else if (new URL(req.url).origin === self.location.origin) {
-    e.respondWith(fetch(req).then(put).catch(() => caches.match(req, { ignoreSearch: true }).then(hit => hit || caches.match('index.html'))));
+    // 'no-cache': tarayıcının eski kopyasına güvenme, sunucuya sor (yoksa dosyaların bir kısmı eski kalabilir)
+    e.respondWith(fetch(req, { cache: 'no-cache' }).then(put).catch(() => caches.match(req, { ignoreSearch: true }).then(hit => hit || caches.match('index.html'))));
   }
 });

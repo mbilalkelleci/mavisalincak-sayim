@@ -16,7 +16,8 @@ let entries = [];              // o sayımdaki bütün telefonların kayıtları
 let totals = new Map();        // barkod → { total, mine (yoksa null), by: Map(telefon adı → adet) }
 let selected = null;           // ekrandaki kartın barkodu
 let tab = 'counted';
-let stopCounts = null, stopEntries = null, stopCamera = null, wakeLock = null, audio = null;
+let stopCounts = null, stopEntries = null, scanner = null, wakeLock = null, audio = null;
+let zoomLevel = 1, torchOn = false;
 let lastScan = { code: '', at: 0 };
 
 // ---------- küçük yardımcılar ----------
@@ -104,7 +105,9 @@ function renderCounts() {
 function renderCount() {
   app.innerHTML = `
     <header class="bar"><button data-act="back" aria-label="Geri">‹</button><div><b>${esc(current.title)}</b><small id="stats"></small></div></header>
-    <div id="cam" hidden><video id="video" muted playsinline></video><div class="aim"></div></div>
+    <div id="cam" hidden><video id="video" muted playsinline></video><div class="aim"></div>
+      <div class="camtools"><button data-act="zoom" id="btnZoom" hidden>Yakınlaştır</button><button data-act="torch" id="btnTorch" hidden>Işık</button></div></div>
+    <p id="camHint" class="muted" hidden>Barkodu kırmızı çizgiye getirin, telefonu sabit tutun. Okumazsa telefonu biraz uzaklaştırın (çok yakında kamera netleyemez); varsa "Yakınlaştır"a basın.</p>
     <div class="row"><button data-act="camera" id="btnCam" class="primary">Kamerayla okut</button></div>
     <div class="row"><input id="q" placeholder="Barkod yazın ya da ürün adı arayın" autocomplete="off" autocapitalize="off" enterkeyhint="done"></div>
     <div id="found"></div>
@@ -219,12 +222,12 @@ function search(text) {
 
 async function toggleCamera() {
   const btn = $('#btnCam'), cam = $('#cam');
-  if (stopCamera) { closeCamera(); return; }
+  if (scanner) { closeCamera(); return; }
   audio ??= new (window.AudioContext || window.webkitAudioContext)();
   btn.disabled = true; btn.textContent = 'Kamera açılıyor…';
   try {
     cam.hidden = false;
-    stopCamera = await startScanner($('#video'), code => {
+    scanner = await startScanner($('#video'), code => {
       const now = Date.now();
       // Aynı barkod kameranın önünde dururken tekrar tekrar sayılmasın: 2 saniye beklet
       if (code === lastScan.code && now - lastScan.at < 2000) { lastScan.at = now; return; }
@@ -232,19 +235,24 @@ async function toggleCamera() {
       scanned(code);
     });
     btn.textContent = 'Kamerayı kapat'; btn.classList.remove('primary');
+    zoomLevel = 1; torchOn = false;
+    $('#camHint').hidden = false;
+    $('#btnZoom').hidden = !scanner.zoom; $('#btnZoom').textContent = 'Yakınlaştır';
+    $('#btnTorch').hidden = !scanner.torch; $('#btnTorch').classList.remove('on');
     try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { }
   } catch (e) {
-    cam.hidden = true; stopCamera = null; btn.textContent = 'Kamerayla okut';
+    cam.hidden = true; scanner = null; btn.textContent = 'Kamerayla okut';
     toast(e.name === 'NotAllowedError' ? 'Kamera izni verilmedi. Tarayıcı ayarlarından izin verin.' : 'Kamera açılamadı: ' + e.message);
   }
   btn.disabled = false;
 }
 
 function closeCamera() {
-  stopCamera?.(); stopCamera = null;
+  scanner?.stop(); scanner = null;
   wakeLock?.release?.().catch(() => { }); wakeLock = null;
   const btn = $('#btnCam'), cam = $('#cam');
   if (cam) cam.hidden = true;
+  if ($('#camHint')) $('#camHint').hidden = true;
   if (btn) { btn.textContent = 'Kamerayla okut'; btn.classList.add('primary'); }
 }
 
@@ -279,6 +287,12 @@ app.addEventListener('click', async ev => {
     } else if (act === 'open') openCount(el.dataset.id);
     else if (act === 'back') leaveCount();
     else if (act === 'camera') await toggleCamera();
+    else if (act === 'zoom' && scanner?.zoom) {
+      // 1× → 2× → 3× → 1× (telefonun izin verdiği kadar)
+      zoomLevel = zoomLevel >= 3 || scanner.zoom.min * (zoomLevel + 1) > scanner.zoom.max ? 1 : zoomLevel + 1;
+      scanner.zoom.set(Math.max(scanner.zoom.min, 1) * zoomLevel);
+      el.textContent = zoomLevel === 1 ? 'Yakınlaştır' : zoomLevel + '×';
+    } else if (act === 'torch' && scanner?.torch) { torchOn = !torchOn; scanner.torch(torchOn); el.classList.toggle('on', torchOn); }
     else if (act === 'tab') { tab = el.dataset.tab; refresh(); }
     else if (act === 'select') { selected = el.dataset.barcode; $('#q').value = ''; $('#found').innerHTML = ''; renderCard(); $('#card').scrollIntoView({ block: 'nearest' }); }
     else if (act === 'plus') { audio ??= new (window.AudioContext || window.webkitAudioContext)(); setMine(selected, (mine(selected) ?? 0) + 1); beep(true); }
@@ -310,4 +324,4 @@ app.addEventListener('keydown', ev => {
 });
 
 window.addEventListener('sayim-hata', ev => toast('Kaydedilemedi: ' + ev.detail));
-document.addEventListener('visibilitychange', () => { if (document.hidden && stopCamera) closeCamera(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && scanner) closeCamera(); });

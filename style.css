@@ -58,3 +58,8 @@ button.link { border: 0; background: none; color: var(--bad); font-weight: 400; 
 
 #toast { position: fixed; left: 12px; right: 12px; bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 20; background: #1b2430; color: #fff; padding: 13px 16px; border-radius: 12px; text-align: center; }
 #toast[hidden] { display: none; }
+.camtools { position: absolute; right: 8px; bottom: 8px; display: flex; gap: 8px; }
+.camtools button { width: auto; padding: 9px 14px; font-size: 15px; background: rgba(255, 255, 255, .9); border: 0; }
+.camtools button[hidden] { display: none; }
+.camtools button.on { background: #ffd54f; }
+#camHint[hidden] { display: none; }
