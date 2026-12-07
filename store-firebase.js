@@ -27,14 +27,15 @@ export async function create(config) {
     register: name => fs.setDoc(fs.doc(db, 'devices', uid), { name, approved: false, createdAt: fs.serverTimestamp() }),
     async loadCatalog() {
       const snap = await fs.getDocs(fs.collection(db, 'catalog'));
-      const items = new Map(); let updatedAt = null;
+      const items = new Map(); let updatedAt = null, banks = [];
       snap.forEach(d => {
         const data = d.data();
         if (data.updatedAt?.toDate) updatedAt = data.updatedAt.toDate();
-        // Her ürün "barkod \t ad \t stok" satırıdır (az yer tutsun diye tek belge içinde liste)
-        for (const row of data.rows ?? []) { const [barcode, name, stock] = row.split('\t'); items.set(barcode, { name, stock: Number(stock) || 0 }); }
+        if (Array.isArray(data.banks) && data.banks.length) banks = data.banks;
+        // Her ürün "barkod \t ad \t stok \t satış fiyatı" satırıdır (az yer tutsun diye tek belge içinde liste)
+        for (const row of data.rows ?? []) { const [barcode, name, stock, price] = row.split('\t'); items.set(barcode, { name, stock: Number(stock) || 0, price: Number(price) || 0 }); }
       });
-      return { items, updatedAt };
+      return { items, updatedAt, banks };
     },
     watchCounts: cb => fs.onSnapshot(fs.query(fs.collection(db, 'counts'), fs.where('status', '==', 'open')), snap =>
       cb(snap.docs.map(d => ({ id: d.id, title: d.data().title, status: d.data().status, createdAt: d.data().createdAt?.toDate?.() ?? new Date() }))
@@ -45,6 +46,16 @@ export async function create(config) {
     setEntry(countId, barcode, qty) {
       fs.setDoc(fs.doc(db, 'counts', countId, 'entries', `${uid}_${barcode}`), { uid, device: deviceName, barcode, qty, at: fs.serverTimestamp() })
         .catch(e => window.dispatchEvent(new CustomEvent('sayim-hata', { detail: e.message })));
+    },
+    // Satış: onay bekleyen kayıt olarak yazılır; fişe çevirmek yalnızca yönetici panelinden yapılır
+    createSale(sale) {
+      fs.addDoc(fs.collection(db, 'sales'), { ...sale, uid, device: deviceName, status: 'pending', at: fs.serverTimestamp() })
+        .catch(e => window.dispatchEvent(new CustomEvent('sayim-hata', { detail: e.message })));
+    },
+    watchMySales: cb => fs.onSnapshot(fs.query(fs.collection(db, 'sales'), fs.where('uid', '==', uid)), snap =>
+      cb(snap.docs.map(d => { const x = d.data(); return { id: d.id, total: x.total, status: x.status, receipt: x.receipt, at: x.at?.toDate?.() ?? new Date(), summary: (x.items ?? []).map(i => i.name + (i.qty !== 1 ? ' ×' + i.qty : '')).join(', ') }; }))),
+    deleteSale(id) {
+      fs.deleteDoc(fs.doc(db, 'sales', id)).catch(e => window.dispatchEvent(new CustomEvent('sayim-hata', { detail: e.message })));
     },
     removeEntry(countId, barcode) {
       fs.deleteDoc(fs.doc(db, 'counts', countId, 'entries', `${uid}_${barcode}`))

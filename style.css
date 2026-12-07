@@ -63,3 +63,16 @@ button.link { border: 0; background: none; color: var(--bad); font-weight: 400; 
 .camtools button[hidden] { display: none; }
 .camtools button.on { background: #ffd54f; }
 #camHint[hidden] { display: none; }
+button.primary small { color: #d6e6fb; }
+select { width: 100%; font: inherit; padding: 13px 12px; border: 1.5px solid var(--line); border-radius: 12px; background: #fff; color: var(--text); margin: 4px 0 10px; }
+.cartline { display: flex; align-items: center; gap: 8px; background: #fff; border: 1.5px solid var(--line); border-radius: 12px; padding: 8px 10px; margin: 5px 0; }
+.cartline .grow { flex: 1; min-width: 0; }
+.cartline .grow b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cartline button { width: 42px; height: 42px; padding: 0; font-size: 22px; flex: none; }
+.cartline button.link { width: auto; height: auto; font-size: 15px; padding: 6px; }
+.cartline .qty { min-width: 26px; text-align: center; font-weight: 700; }
+.cartline .sum { min-width: 86px; text-align: right; flex: none; }
+.total { display: flex; justify-content: space-between; align-items: baseline; padding: 12px 4px 4px; }
+.total b { font-size: 30px; color: var(--blue-dark); }
+button.save { font-size: 20px; padding: 18px 12px; margin-top: 6px; }
+.badge.wait { background: #ef8f00; }

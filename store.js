@@ -5,7 +5,10 @@
 // Her iki kayıt da aynı işlevleri sunar:
 //   start(onState)                  onState({ uid, device })  device: null | { name, approved }
 //   register(name)                  bu telefonu adıyla kaydeder (onay bekler)
-//   loadCatalog()                   { items: Map(barkod → { name, stock }), updatedAt }
+//   loadCatalog()                   { items: Map(barkod → { name, stock, price }), updatedAt, banks: [ad] }
+//   createSale({ items: [{ barcode, name, qty, price }], total, method, bank })   onay bekleyen satış
+//   watchMySales(cb) → durdur()     cb([{ id, total, status, receipt, at, summary }])  bu telefonun satışları
+//   deleteSale(id)                  onay bekleyen kendi satışını siler
 //   watchCounts(cb) → durdur()      cb([{ id, title, status, createdAt }])
 //   createCount(title)
 //   watchEntries(countId, cb) → durdur()   cb([{ uid, device, barcode, qty }])

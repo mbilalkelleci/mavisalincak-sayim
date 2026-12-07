@@ -19,6 +19,8 @@ let tab = 'counted';
 let stopCounts = null, stopEntries = null, scanner = null, wakeLock = null, audio = null;
 let zoomLevel = 1, torchOn = false;
 let lastScan = { code: '', at: 0 };
+// Satış ekranı
+let inSale = false, cart = [], pay = { method: 'Nakit', bank: '' }, mySales = [], stopSales = null;
 
 // ---------- küçük yardımcılar ----------
 let toastTimer;
@@ -63,7 +65,7 @@ async function enter() {
   stopCounts?.();
   stopCounts = store.watchCounts(list => {
     counts = list;
-    if (!current) renderCounts();
+    if (!current) { if (!inSale) renderCounts(); }
     else if (!list.some(c => c.id === current.id)) { toast('Bu sayım yönetici tarafından kapatıldı.'); leaveCount(); }
   });
 }
@@ -90,6 +92,8 @@ function renderCounts() {
   const when = catalog.updatedAt ? catalog.updatedAt.toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' }) : 'bilinmiyor';
   const today = new Date().toLocaleDateString('tr-TR');
   app.innerHTML = `<section class="box">
+    <h1>Mavi Salıncak</h1>
+    <button data-act="sale" class="primary big">Satış yap<small>Ürünleri okutup satışı kaydedin; panelde onaylanınca fişe dönüşür</small></button>
     <h1>Sayımlar</h1>
     <p class="muted">${esc(me.device.name)} • ${num(catalog.items.size)} ürün • liste: ${esc(when)}</p>
     ${catalog.items.size === 0 ? '<p class="warn">Ürün listesi henüz gönderilmemiş. Yönetici panelinden "Ürün listesini gönder" yapılmalı.</p>' : ''}
@@ -202,6 +206,7 @@ function setMine(barcode, qty) {
 function scanned(raw) {
   const barcode = cleanBarcode(raw);
   if (!validBarcode(barcode)) return;
+  if (inSale) return saleScanned(barcode);
   if (!product(barcode)) { selected = barcode; beep(false); renderCard(); $('#card').scrollIntoView({ block: 'nearest' }); return; }
   setMine(barcode, (mine(barcode) ?? 0) + 1);
   beep(true);
@@ -216,7 +221,7 @@ function search(text) {
     const hay = fold(p.name) + ' ' + barcode;
     if (words.every(w => hay.includes(w))) { hits.push(barcode); if (hits.length === 30) break; }
   }
-  found.innerHTML = hits.map(b => itemRow(b, product(b).name)).join('') || '<p class="center muted">Eşleşen ürün yok.</p>';
+  found.innerHTML = hits.map(b => inSale ? saleRow(b) : itemRow(b, product(b).name)).join('') || '<p class="center muted">Eşleşen ürün yok.</p>';
   return hits;
 }
 
@@ -269,6 +274,83 @@ function leaveCount() {
   renderCounts();
 }
 
+// ---------- satış ----------
+const tl = n => Number(n).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ₺';
+const lineTotal = i => Math.round(i.qty * i.price * 100) / 100;
+const cartTotal = () => Math.round(cart.reduce((sum, i) => sum + lineTotal(i), 0) * 100) / 100;
+
+function openSale() {
+  inSale = true; cart = []; pay = { method: 'Nakit', bank: '' };
+  app.innerHTML = `
+    <header class="bar"><button data-act="back" aria-label="Geri">‹</button><div><b>Satış</b><small>${esc(me.device.name)}</small></div></header>
+    <div id="cam" hidden><video id="video" muted playsinline></video><div class="aim"></div>
+      <div class="camtools"><button data-act="zoom" id="btnZoom" hidden>Yakınlaştır</button><button data-act="torch" id="btnTorch" hidden>Işık</button></div></div>
+    <p id="camHint" class="muted" hidden>Barkodu kırmızı çizgiye getirin, telefonu sabit tutun. Her okutma sepete 1 adet ekler.</p>
+    <div class="row"><button data-act="camera" id="btnCam" class="primary">Kamerayla okut</button></div>
+    <div class="row"><input id="q" placeholder="Barkod yazın ya da ürün adı arayın" autocomplete="off" autocapitalize="off" enterkeyhint="done"></div>
+    <div id="found"></div>
+    <div id="cart"></div>
+    <div id="mysales"></div>`;
+  refreshSale();
+  stopSales = store.watchMySales(list => { mySales = list; renderMySales(); });
+}
+
+function leaveSale() {
+  if (cart.length && !confirm('Sepetteki ürünler silinsin mi?')) return;
+  closeCamera(); stopSales?.(); stopSales = null; inSale = false; cart = [];
+  renderCounts();
+}
+
+function saleRow(barcode) {
+  const p = product(barcode);
+  return `<button class="item" data-act="select" data-barcode="${esc(barcode)}">
+    <span><b>${esc(p.name)}</b><small>${esc(barcode)} • stokta ${num(p.stock)}</small></span><span class="right"><b>${tl(p.price)}</b></span></button>`;
+}
+
+function addToCart(barcode, delta) {
+  const p = product(barcode);
+  if (!p) return;
+  let line = cart.find(i => i.barcode === barcode);
+  if (!line) { if (delta <= 0) return; cart.push(line = { barcode, name: p.name, price: p.price, qty: 0 }); }
+  line.qty = Math.min(MAX_QTY, line.qty + delta);
+  if (line.qty <= 0) cart = cart.filter(i => i !== line);
+  refreshSale();
+}
+
+function saleScanned(barcode) {
+  if (!product(barcode)) { beep(false); toast('Bu barkod ürün listesinde yok: ' + barcode); return; }
+  addToCart(barcode, 1); beep(true);
+}
+
+function refreshSale() {
+  const el = $('#cart');
+  if (!el) return;
+  if (!cart.length) { el.innerHTML = '<p class="center muted">Sepet boş. Ürün okutun ya da adını yazıp seçin.</p>'; return; }
+  const needBank = pay.method !== 'Nakit', banks = catalog.banks ?? [];
+  el.innerHTML = cart.map(i => `<div class="cartline">
+      <div class="grow"><b>${esc(i.name)}</b><small>${num(i.qty)} × ${tl(i.price)}${product(i.barcode).stock < i.qty ? ' • stokta ' + num(product(i.barcode).stock) + ' görünüyor' : ''}</small></div>
+      <button data-act="cminus" data-barcode="${esc(i.barcode)}" aria-label="Azalt">−</button><span class="qty">${num(i.qty)}</span><button data-act="cplus" data-barcode="${esc(i.barcode)}" aria-label="Artır">+</button>
+      <b class="sum">${tl(lineTotal(i))}</b></div>`).join('')
+    + `<div class="total"><span>${num(cart.reduce((n, i) => n + i.qty, 0))} adet ürün</span><b>${tl(cartTotal())}</b></div>
+    <label>Ödeme</label>
+    <div class="row three">${['Nakit', 'Kart', 'Havale'].map(m => `<button data-act="pay" data-method="${m}" class="${pay.method === m ? 'primary' : ''}">${m}</button>`).join('')}</div>
+    ${!needBank ? '' : banks.length
+      ? `<select id="bank"><option value="">Banka seçin…</option>${banks.map(b => `<option${b === pay.bank ? ' selected' : ''}>${esc(b)}</option>`).join('')}</select>`
+      : '<p class="warn">Banka listesi gelmemiş. Panelden ürün listesi yeniden gönderilmeli.</p>'}
+    <button data-act="savesale" class="primary save" ${!needBank || pay.bank ? '' : 'disabled'}>✔ Satışı kaydet — ${tl(cartTotal())}</button>
+    <button data-act="clearcart" class="link">Sepeti boşalt</button>`;
+}
+
+function renderMySales() {
+  const el = $('#mysales');
+  if (!el) return;
+  const recent = mySales.filter(x => Date.now() - x.at < 48 * 3600e3).sort((a, b) => b.at - a.at).slice(0, 15);
+  el.innerHTML = !recent.length ? '' : '<hr><label>Bu telefondan girilen son satışlar</label>' + recent.map(x => `<div class="cartline">
+      <div class="grow"><b>${tl(x.total)}</b><small>${esc(x.at.toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' }))} • ${esc(x.summary)}</small></div>
+      <span class="badge ${x.status === 'accepted' ? 'ok' : x.status === 'rejected' ? 'bad' : 'wait'}">${x.status === 'accepted' ? 'Fiş #' + esc(x.receipt) : x.status === 'rejected' ? 'Reddedildi' : 'Onay bekliyor'}</span>
+      ${x.status === 'pending' ? `<button data-act="delsale" data-id="${esc(x.id)}" class="link">Sil</button>` : ''}</div>`).join('');
+}
+
 // ---------- olaylar ----------
 app.addEventListener('click', async ev => {
   const el = ev.target.closest('[data-act]');
@@ -285,7 +367,21 @@ app.addEventListener('click', async ev => {
       if (!title) return toast('Sayıma bir ad yazın.');
       el.disabled = true; await store.createCount(title); toast('Sayım başlatıldı.');
     } else if (act === 'open') openCount(el.dataset.id);
-    else if (act === 'back') leaveCount();
+    else if (act === 'back') inSale ? leaveSale() : leaveCount();
+    else if (act === 'sale') openSale();
+    else if (act === 'select' && inSale) { $('#q').value = ''; $('#found').innerHTML = ''; addToCart(el.dataset.barcode, 1); }
+    else if (act === 'cplus') addToCart(el.dataset.barcode, 1);
+    else if (act === 'cminus') addToCart(el.dataset.barcode, -1);
+    else if (act === 'clearcart') { if (confirm('Sepet boşaltılsın mı?')) { cart = []; refreshSale(); } }
+    else if (act === 'pay') { pay = { method: el.dataset.method, bank: pay.bank }; refreshSale(); }
+    else if (act === 'savesale') {
+      if (!cart.length) return;
+      if (pay.method !== 'Nakit' && !pay.bank) return toast('Banka seçin.');
+      if (!confirm(`${tl(cartTotal())} tutarındaki satış kaydedilsin mi?\n\nÖdeme: ${pay.method}${pay.method === 'Nakit' ? '' : ' – ' + pay.bank}`)) return;
+      store.createSale({ items: cart.map(i => ({ barcode: i.barcode, name: i.name, qty: i.qty, price: i.price })), total: cartTotal(), method: pay.method, bank: pay.method === 'Nakit' ? '' : pay.bank });
+      cart = []; pay = { method: 'Nakit', bank: '' }; refreshSale();
+      toast('Satış kaydedildi. Panelde onaylanınca fişe dönüşür.');
+    } else if (act === 'delsale') { if (confirm('Onay bekleyen bu satış silinsin mi?')) store.deleteSale(el.dataset.id); }
     else if (act === 'camera') await toggleCamera();
     else if (act === 'zoom' && scanner?.zoom) {
       // 1× → 2× → 3× → 1× (telefonun izin verdiği kadar)
@@ -311,6 +407,7 @@ app.addEventListener('click', async ev => {
 });
 
 app.addEventListener('input', ev => { if (ev.target.id === 'q') search(ev.target.value); });
+app.addEventListener('change', ev => { if (ev.target.id === 'bank') { pay.bank = ev.target.value; refreshSale(); } });
 app.addEventListener('keydown', ev => {
   if (ev.key !== 'Enter') return;
   if (ev.target.id === 'name') return $('[data-act=register]').click();
@@ -320,7 +417,7 @@ app.addEventListener('keydown', ev => {
   if (!text) return;
   if (product(text) || /^\d{6,}$/.test(text)) { ev.target.value = ''; $('#found').innerHTML = ''; scanned(text); return; }
   const hits = search(ev.target.value);
-  if (hits.length === 1) { selected = hits[0]; ev.target.value = ''; $('#found').innerHTML = ''; renderCard(); }
+  if (hits.length === 1) { ev.target.value = ''; $('#found').innerHTML = ''; if (inSale) addToCart(hits[0], 1); else { selected = hits[0]; renderCard(); } }
 });
 
 window.addEventListener('sayim-hata', ev => toast('Kaydedilemedi: ' + ev.detail));

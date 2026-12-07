@@ -1,7 +1,7 @@
 // Deneme kaydı: hiçbir yere bağlanmaz. Veriler tarayıcıda durur; aynı tarayıcının her sekmesi ayrı bir telefon sayılır.
 // index.html?demo  (onay ekranını görmek için: ?demo&onay=bekle)
 const KEY = 'sayim-demo';
-const read = () => JSON.parse(localStorage.getItem(KEY) || '{"devices":{},"counts":[],"entries":{}}');
+const read = () => ({ sales: [], ...JSON.parse(localStorage.getItem(KEY) || '{"devices":{},"counts":[],"entries":{}}') });
 
 export function create() {
   const chan = new BroadcastChannel(KEY);
@@ -21,12 +21,15 @@ export function create() {
       const rows = [['8690001000011', 'Çelik Kolye Kalp', 12], ['8690001000028', 'Gümüş Küpe Yıldız', 7], ['8690001000035', 'Saç Tokası Kadife', 40],
         ['8690001000042', 'Bileklik Deri Kahve', 5], ['8690001000059', 'Yüzük Ayarlanabilir', 18], ['8690001000066', 'Anahtarlık Ayıcık', 0],
         ['1001', 'Kolye Zincir İnce', 3], ['1002', 'Küpe Halka Büyük', 9]];
-      return { items: new Map(rows.map(([b, n, s]) => [b, { name: n, stock: s }])), updatedAt: new Date() };
+      return { items: new Map(rows.map(([b, n, s], i) => [b, { name: n, stock: s, price: 50 + i * 37.5 }])), updatedAt: new Date(), banks: ['Ziraat', 'Garanti'] };
     },
     watchCounts: cb => watch(() => cb(read().counts.filter(c => c.status === 'open').map(c => ({ ...c, createdAt: new Date(c.createdAt) })).reverse())),
     async createCount(title) { const d = read(); d.counts.push({ id: 'c' + Date.now(), title, status: 'open', createdAt: Date.now() }); write(d); },
     watchEntries: (countId, cb) => watch(() => cb(Object.values(read().entries[countId] ?? {}))),
     setEntry(countId, barcode, qty) { const d = read(); (d.entries[countId] ??= {})[`${uid}_${barcode}`] = { uid, device: name(), barcode, qty }; write(d); },
+    createSale(sale) { const d = read(); d.sales.push({ ...sale, id: 's' + Date.now(), uid, status: 'pending', at: Date.now() }); write(d); },
+    watchMySales: cb => watch(() => cb(read().sales.filter(x => x.uid === uid).map(x => ({ id: x.id, total: x.total, status: x.status, receipt: x.receipt, at: new Date(x.at), summary: x.items.map(i => i.name + (i.qty !== 1 ? ' ×' + i.qty : '')).join(', ') })))),
+    deleteSale(id) { const d = read(); d.sales = d.sales.filter(x => x.id !== id); write(d); },
     removeEntry(countId, barcode) { const d = read(); delete d.entries[countId]?.[`${uid}_${barcode}`]; write(d); }
   };
 }
