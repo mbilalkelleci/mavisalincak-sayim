@@ -3,7 +3,8 @@
 //  - Telefonun kendi okuyucusu varsa (Android Chrome) o kullanılır; yoksa ya da 3 saniyede bir şey okuyamazsa
 //    ZXing kitaplığı da devreye girer (iPhone'da hep ZXing).
 //  - Destekleyen telefonlarda sürekli netleme açılır; yakınlaştırma ve ışık (flaş) düğmeleri için bilgi döner.
-const ZXING = 'https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/+esm';
+export const ZXING_URL = 'https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/+esm';
+const ZXING = ZXING_URL;
 const FORMATS = ['ean_13', 'ean_8', 'code_128', 'code_39', 'upc_a', 'upc_e', 'itf', 'codabar', 'qr_code'];
 const HINT_POSSIBLE_FORMATS = 2, HINT_TRY_HARDER = 3;   // ZXing DecodeHintType değerleri
 const MAX_WIDTH = 1600;

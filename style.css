@@ -76,3 +76,6 @@ select { width: 100%; font: inherit; padding: 13px 12px; border: 1.5px solid var
 .total b { font-size: 30px; color: var(--blue-dark); }
 button.save { font-size: 20px; padding: 18px 12px; margin-top: 6px; }
 .badge.wait { background: #ef8f00; }
+#net { background: #ef8f00; color: #fff; font-size: 14px; font-weight: 600; text-align: center; padding: 7px 10px; }
+#net[hidden] { display: none; }
+.badge.unsent { background: #78909c; }

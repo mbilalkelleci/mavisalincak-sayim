@@ -1,5 +1,5 @@
 import { createStore } from './store.js';
-import { startScanner } from './scanner.js';
+import { startScanner, ZXING_URL } from './scanner.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const app = $('#app');
@@ -11,7 +11,7 @@ const MAX_QTY = 100000;
 let store, me = { uid: null, device: null };
 let catalog = null;            // { items: Map(barkod → { name, stock }), updatedAt }
 let counts = [];               // açık sayımlar
-let current = null;            // içinde bulunulan sayım { id, title }
+let current = null;            // içinde bulunulan liste { id, title, kind: 'stock' (stok sayımı) | 'stall' (tezgah) }
 let entries = [];              // o sayımdaki bütün telefonların kayıtları
 let totals = new Map();        // barkod → { total, mine (yoksa null), by: Map(telefon adı → adet) }
 let selected = null;           // ekrandaki kartın barkodu
@@ -19,10 +19,18 @@ let tab = 'counted';
 let stopCounts = null, stopEntries = null, scanner = null, wakeLock = null, audio = null;
 let zoomLevel = 1, torchOn = false;
 let lastScan = { code: '', at: 0 };
+let unsentEntries = 0;         // internete gönderilmeyi bekleyen sayım kaydı
+// Tezgah: izlenen tezgah listesi { id, title, taken: Map(barkod → götürülen), sold: Map(barkod → satılan) } — bütün telefonların toplamı
+let stall = null, stopStall = null;
 // Satış ekranı
 let inSale = false, cart = [], pay = { method: 'Nakit', bank: '' }, mySales = [], stopSales = null;
 
 // ---------- küçük yardımcılar ----------
+/** İnternet yokken üstte bilgi şeridi gösterir. */
+function showNet() { $('#net').hidden = navigator.onLine; }
+window.addEventListener('online', showNet);
+window.addEventListener('offline', showNet);
+
 let toastTimer;
 function toast(text) {
   const t = $('#toast');
@@ -40,9 +48,46 @@ const product = barcode => catalog.items.get(barcode);
 const cleanBarcode = s => String(s).trim().replace(/\s+/g, '');
 const validBarcode = b => b.length > 0 && b.length <= 64 && !/[\/\t\n]/.test(b);
 
+// ---------- tezgah ----------
+const isStall = () => current?.kind === 'stall';
+/** Satışların düşeceği tezgah listesi: açık olanların en yenisi. */
+const activeStall = () => counts.find(c => c.kind === 'stall') ?? null;
+const sumByBarcode = list => { const m = new Map(); for (const x of list) m.set(x.barcode, (m.get(x.barcode) ?? 0) + (Number(x.qty) || 0)); return m; };
+/** Tezgah ekranında kalan adet (götürülen, ekrandaki en güncel sayıdan alınır). */
+const remaining = b => (totals.get(b)?.total ?? 0) - (stall?.sold.get(b) ?? 0);
+/** Satış ekranında tezgahta kalan adet. */
+const stallLeft = b => (stall.taken.get(b) ?? 0) - (stall.sold.get(b) ?? 0);
+
+function watchStall(c) {
+  if (stall?.id === c.id) return;
+  unwatchStall();
+  const s = stall = { id: c.id, title: c.title, taken: new Map(), sold: new Map() };
+  const changed = () => {
+    if (stall !== s) return;
+    if (inSale) { refreshSale(); if ($('#q')?.value) search($('#q').value); } else refresh();
+  };
+  const stopTaken = store.watchEntries(c.id, list => { s.taken = sumByBarcode(list); changed(); });
+  // Reddedilen satış tezgahtan düşmez (ürün tezgahta duruyor demektir)
+  const stopSold = store.watchStallSales(c.id, list => { s.sold = sumByBarcode(list.filter(x => x.status !== 'rejected').flatMap(x => x.items)); changed(); });
+  stopStall = () => { stopTaken(); stopSold(); };
+}
+function unwatchStall() { stopStall?.(); stopStall = null; stall = null; }
+
 // ---------- açılış ----------
 (async function main() {
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => { });
+  showNet();
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('sw.js').catch(() => { });
+    // Barkod kitaplığı ilk kamera açılışında indirilir; internetsiz yerde de açılabilsin diye önceden telefona al
+    const warm = () => { if (navigator.serviceWorker.controller && navigator.onLine) import(ZXING_URL).catch(() => { }); };
+    navigator.serviceWorker.ready.then(warm);
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      warm();
+      // Uygulamanın yeni hali indi: ortada yarım iş yoksa hemen yeni hale geç
+      if (hadController && !current && !inSale) location.reload();
+    });
+  }
   try { store = await createStore(); }
   catch (e) { app.innerHTML = `<section class="box"><h1>Bağlanılamadı</h1><p>İnternet bağlantısını kontrol edip sayfayı yenileyin.</p><p class="muted">${esc(e.message)}</p></section>`; return; }
   if (!store) { app.innerHTML = '<section class="box"><h1>Kurulum tamamlanmadı</h1><p>Ortak kayıt adresi henüz girilmedi (config.js).</p></section>'; return; }
@@ -60,13 +105,22 @@ const validBarcode = b => b.length > 0 && b.length <= 64 && !/[\/\t\n]/.test(b);
 
 async function enter() {
   app.innerHTML = '<p class="center muted">Ürün listesi yükleniyor…</p>';
-  try { catalog = await store.loadCatalog(); }
+  try {
+    catalog = await store.loadCatalog(fresh => {       // internet varsa arkadan gelen yeni liste
+      catalog = fresh;
+      if (current) refresh(); else if (!inSale) renderCounts();
+    });
+  }
   catch (e) { app.innerHTML = `<section class="box"><h1>Ürün listesi alınamadı</h1><p class="muted">${esc(e.message)}</p><button data-act="reload" class="primary">Tekrar dene</button></section>`; return; }
   stopCounts?.();
   stopCounts = store.watchCounts(list => {
     counts = list;
-    if (!current) { if (!inSale) renderCounts(); }
-    else if (!list.some(c => c.id === current.id)) { toast('Bu sayım yönetici tarafından kapatıldı.'); leaveCount(); }
+    if (inSale) {
+      // Satış sırasında tezgah listesi açıldı / kapatıldı: satışlar artık yeni duruma göre düşer
+      const s = activeStall();
+      if (s?.id !== stall?.id) { if (s) watchStall(s); else unwatchStall(); renderSaleHead(); refreshSale(); }
+    } else if (!current) renderCounts();
+    else if (!list.some(c => c.id === current.id)) { toast('Bu liste yönetici tarafından kapatıldı.'); leaveCount(); }
   });
 }
 
@@ -90,19 +144,24 @@ function renderWait() {
 
 function renderCounts() {
   const when = catalog.updatedAt ? catalog.updatedAt.toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' }) : 'bilinmiyor';
-  const today = new Date().toLocaleDateString('tr-TR');
+  const open = kind => counts.filter(c => c.kind === kind)
+    .map(c => `<button class="big" data-act="open" data-id="${esc(c.id)}">${esc(c.title)}<small>${esc(c.createdAt.toLocaleDateString('tr-TR'))}</small></button>`).join('');
+  const st = activeStall();
   app.innerHTML = `<section class="box">
     <h1>Mavi Salıncak</h1>
-    <button data-act="sale" class="primary big">Satış yap<small>Ürünleri okutup satışı kaydedin; panelde onaylanınca fişe dönüşür</small></button>
-    <h1>Sayımlar</h1>
     <p class="muted">${esc(me.device.name)} • ${num(catalog.items.size)} ürün • liste: ${esc(when)}</p>
     ${catalog.items.size === 0 ? '<p class="warn">Ürün listesi henüz gönderilmemiş. Yönetici panelinden "Ürün listesini gönder" yapılmalı.</p>' : ''}
-    ${counts.length ? counts.map(c => `<button class="big" data-act="open" data-id="${esc(c.id)}">${esc(c.title)}<small>${esc(c.createdAt.toLocaleDateString('tr-TR'))}</small></button>`).join('')
-      : '<p>Açık sayım yok. Aşağıdan yeni bir sayım başlatın.</p>'}
+    <button data-act="sale" class="primary big">Satış yap<small>${st ? `Satılanlar "${esc(st.title)}" tezgahından düşer` : 'Ürünleri okutup satışı kaydedin'}; panelde onaylanınca fişe dönüşür</small></button>
     <hr>
-    <label for="title">Yeni sayım</label>
-    <input id="title" maxlength="60" value="Sayım ${esc(today)}" autocomplete="off">
-    <button data-act="create">Yeni sayım başlat</button>
+    <h1>Tezgah</h1>
+    <p class="muted">Tezgaha götürdüklerinizi okutun. Satışlar bu listeden düşer, tezgahta kalan görünür. Dükkanın stoğunu değiştirmez.</p>
+    ${open('stall')}
+    <button data-act="create" data-kind="stall">Yeni tezgah listesi başlat</button>
+    <hr>
+    <h1>Stok sayımı</h1>
+    <p class="muted">Dükkandaki stoğun tamamını saymak içindir; panelde onaylanınca stok sayılan adede eşitlenir. Tezgah için kullanmayın.</p>
+    ${open('stock')}
+    <button data-act="create" data-kind="stock">Yeni stok sayımı başlat</button>
   </section>`;
 }
 
@@ -112,18 +171,16 @@ function renderCount() {
     <div id="cam" hidden><video id="video" muted playsinline></video><div class="aim"></div>
       <div class="camtools"><button data-act="zoom" id="btnZoom" hidden>Yakınlaştır</button><button data-act="torch" id="btnTorch" hidden>Işık</button></div></div>
     <p id="camHint" class="muted" hidden>Barkodu kırmızı çizgiye getirin, telefonu sabit tutun. Okumazsa telefonu biraz uzaklaştırın (çok yakında kamera netleyemez); varsa "Yakınlaştır"a basın.</p>
-    <div class="row"><button data-act="camera" id="btnCam" class="primary">Kamerayla okut</button></div>
+    <div class="row"><button data-act="camera" id="btnCam" class="primary">Kamerayla okut</button>${isStall() ? '<button data-act="sale">Satış yap</button>' : ''}</div>
     <div class="row"><input id="q" placeholder="Barkod yazın ya da ürün adı arayın" autocomplete="off" autocapitalize="off" enterkeyhint="done"></div>
     <div id="found"></div>
     <div id="card"></div>
-    <nav class="tabs">
-      <button data-act="tab" data-tab="counted"></button><button data-act="tab" data-tab="diff"></button><button data-act="tab" data-tab="missing"></button>
-    </nav>
+    <nav class="tabs">${(isStall() ? ['taken', 'left', 'out'] : ['counted', 'diff', 'missing']).map(t => `<button data-act="tab" data-tab="${t}"></button>`).join('')}</nav>
     <div id="list"></div>`;
   refresh();
 }
 
-/** Sayım ekranının değişen kısımlarını günceller (kamera görüntüsüne dokunmadan). */
+/** Sayım / tezgah ekranının değişen kısımlarını günceller (kamera görüntüsüne dokunmadan). */
 function refresh() {
   if (!current || !$('#list')) return;
   totals = new Map();
@@ -134,19 +191,32 @@ function refresh() {
     t.by.set(e.device || 'Adsız telefon', (t.by.get(e.device || 'Adsız telefon') ?? 0) + e.qty);
     if (e.uid === me.uid) t.mine = e.qty;
   }
-  const phones = new Set(entries.map(e => e.uid)).size;
-  $('#stats').textContent = `${num(totals.size)} ürün sayıldı • ${phones} telefon`;
+  const waiting = unsentEntries ? ` • ${num(unsentEntries)} kayıt gönderilmeyi bekliyor` : '';
+  let lists, labels;
+  if (isStall()) {
+    const sold = stall?.sold ?? new Map();
+    const all = [...new Set([...totals.keys(), ...sold.keys()])];   // listeye okutulmadan satılanlar da görünsün
+    const sum = values => [...values].reduce((a, v) => a + v, 0);
+    $('#stats').textContent = `${num(sum([...totals.values()].map(t => t.total)))} adet götürüldü • ${num(sum(sold.values()))} satıldı` + waiting;
+    lists = { taken: [...totals.keys()], left: all.filter(b => remaining(b) > 0), out: all.filter(b => remaining(b) <= 0) };
+    labels = { taken: 'Götürülen', left: 'Kalan', out: 'Biten' };
+  } else {
+    const phones = new Set(entries.map(e => e.uid)).size;
+    $('#stats').textContent = `${num(totals.size)} ürün sayıldı • ${phones} telefon` + waiting;
+    const counted = [...totals.keys()];
+    lists = {
+      counted, diff: counted.filter(b => totals.get(b).total !== (product(b)?.stock ?? 0)),
+      missing: [...catalog.items.keys()].filter(b => !totals.has(b) && product(b).stock !== 0)
+    };
+    labels = { counted: 'Sayılan', diff: 'Farklı', missing: 'Sayılmayan' };
+  }
+  for (const b of app.querySelectorAll('.tabs button')) { b.textContent = `${labels[b.dataset.tab]} (${num(lists[b.dataset.tab].length)})`; b.classList.toggle('on', b.dataset.tab === tab); }
 
-  const counted = [...totals.keys()];
-  const diff = counted.filter(b => totals.get(b).total !== (product(b)?.stock ?? 0));
-  const missing = [...catalog.items.keys()].filter(b => !totals.has(b) && product(b).stock !== 0);
-  const labels = { counted: `Sayılan (${num(counted.length)})`, diff: `Farklı (${num(diff.length)})`, missing: `Sayılmayan (${num(missing.length)})` };
-  for (const b of app.querySelectorAll('.tabs button')) { b.textContent = labels[b.dataset.tab]; b.classList.toggle('on', b.dataset.tab === tab); }
-
-  const rows = { counted, diff, missing }[tab].map(b => ({ b, name: product(b)?.name ?? 'Listede olmayan barkod' }))
+  const rows = lists[tab].map(b => ({ b, name: product(b)?.name ?? 'Listede olmayan barkod' }))
     .sort((x, y) => x.name.localeCompare(y.name, 'tr'));
   const LIMIT = 200;
-  $('#list').innerHTML = (rows.length ? '' : `<p class="center muted">${tab === 'counted' ? 'Henüz ürün sayılmadı.' : 'Bu listede ürün yok.'}</p>`)
+  const empty = tab === 'counted' ? 'Henüz ürün sayılmadı.' : tab === 'taken' ? 'Henüz ürün okutulmadı. Tezgaha götürdüklerinizi okutun.' : 'Bu listede ürün yok.';
+  $('#list').innerHTML = (rows.length ? '' : `<p class="center muted">${empty}</p>`)
     + rows.slice(0, LIMIT).map(({ b, name }) => itemRow(b, name)).join('')
     + (rows.length > LIMIT ? `<p class="center muted">İlk ${LIMIT} ürün gösteriliyor (toplam ${num(rows.length)}). Aramak için yukarıdaki kutuyu kullanın.</p>` : '');
   renderCard();
@@ -154,6 +224,14 @@ function refresh() {
 
 function itemRow(barcode, name) {
   const t = totals.get(barcode), stock = product(barcode)?.stock ?? 0;
+  if (isStall()) {
+    const sold = stall?.sold.get(barcode) ?? 0, rem = remaining(barcode);
+    return `<button class="item" data-act="select" data-barcode="${esc(barcode)}">
+      <span><b>${esc(name)}</b><small>${esc(barcode)}</small></span>
+      <span class="right">${t || sold ? `<b>${num(rem)}</b><small>götürülen ${num(t?.total ?? 0)} • satılan ${num(sold)}</small>` : `<small>dükkanda</small><b>${num(stock)}</b>`}</span>
+      ${rem < 0 ? `<span class="badge bad">${num(rem)}</span>` : rem === 0 && t ? '<span class="badge ok">bitti</span>' : ''}
+    </button>`;
+  }
   const d = t ? t.total - stock : null;
   return `<button class="item" data-act="select" data-barcode="${esc(barcode)}">
     <span><b>${esc(name)}</b><small>${esc(barcode)}</small></span>
@@ -167,8 +245,31 @@ function renderCard() {
   if (!card) return;
   if (!selected) { card.innerHTML = ''; return; }
   const p = product(selected), t = totals.get(selected), stock = p?.stock ?? 0;
-  const d = t ? t.total - stock : null;
   const others = t ? [...t.by].map(([n, q]) => `${esc(n)}: ${num(q)}`).join(' • ') : '';
+  const buttons = `<div class="row three">
+      <button data-act="minus" ${t?.mine ? '' : 'disabled'}>−1</button>
+      <button data-act="plus" class="primary">+1</button>
+      <button data-act="setqty">Adet yaz</button>
+    </div>`;
+  if (isStall()) {
+    const sold = stall?.sold.get(selected) ?? 0, rem = remaining(selected);
+    card.innerHTML = `<div class="card ${rem < 0 ? 'bad' : ''}">
+    <div class="name">${p ? esc(p.name) : 'Listede olmayan barkod'}</div>
+    <div class="muted">${esc(selected)}${p ? ' • dükkan stoğu ' + num(stock) : ''}</div>
+    ${p ? '' : '<p class="warn">Bu barkod ürün listesinde yok. Yanlış okunmuş olabilir.</p>'}
+    <div class="nums">
+      <div><small>Götürülen</small><b>${t ? num(t.total) : '–'}</b></div>
+      <div><small>Satılan</small><b>${num(sold)}</b></div>
+      <div><small>Kalan</small><b>${t || sold ? num(rem) : '–'}</b></div>
+    </div>
+    ${others ? `<div class="muted">${others}</div>` : ''}
+    ${rem < 0 ? '<p class="warn">Götürülenden fazla satılmış görünüyor. Tezgaha götürülen adedi düzeltin.</p>' : ''}
+    ${buttons}
+    ${t && t.mine !== null ? '<button data-act="remove" class="link">Bu telefonun tezgah listesinden çıkar</button>' : ''}
+  </div>`;
+    return;
+  }
+  const d = t ? t.total - stock : null;
   card.innerHTML = `<div class="card ${d === null ? '' : d === 0 ? 'ok' : 'bad'}">
     <div class="name">${p ? esc(p.name) : 'Listede olmayan barkod'}</div>
     <div class="muted">${esc(selected)}</div>
@@ -180,11 +281,7 @@ function renderCard() {
     </div>
     ${others ? `<div class="muted">${others}</div>` : ''}
     ${t?.mine === 0 ? '<p class="warn">Bu üründen 0 adet saydınız (rafta yok demek). Yanlışlıkla okuttuysanız "Sayımdan çıkar"a basın.</p>' : ''}
-    <div class="row three">
-      <button data-act="minus" ${t?.mine ? '' : 'disabled'}>−1</button>
-      <button data-act="plus" class="primary">+1</button>
-      <button data-act="setqty">Adet yaz</button>
-    </div>
+    ${buttons}
     ${t && t.mine !== null ? '<button data-act="remove" class="link">Bu telefonun sayımından çıkar</button>' : ''}
   </div>`;
 }
@@ -264,13 +361,14 @@ function closeCamera() {
 function openCount(id) {
   const c = counts.find(x => x.id === id);
   if (!c) return;
-  current = { id: c.id, title: c.title }; entries = []; selected = null; tab = 'counted';
+  current = { id: c.id, title: c.title, kind: c.kind }; entries = []; selected = null; tab = isStall() ? 'taken' : 'counted';
   renderCount();
-  stopEntries = store.watchEntries(current.id, list => { entries = list; refresh(); });
+  stopEntries = store.watchEntries(current.id, (list, unsent = 0) => { entries = list; unsentEntries = unsent; refresh(); });
+  if (isStall()) watchStall(c);
 }
 
 function leaveCount() {
-  closeCamera(); stopEntries?.(); stopEntries = null; current = null; entries = [];
+  closeCamera(); stopEntries?.(); stopEntries = null; current = null; entries = []; unwatchStall();
   renderCounts();
 }
 
@@ -280,9 +378,13 @@ const lineTotal = i => Math.round(i.qty * i.price * 100) / 100;
 const cartTotal = () => Math.round(cart.reduce((sum, i) => sum + lineTotal(i), 0) * 100) / 100;
 
 function openSale() {
+  // Tezgah ekranından gelindiyse o ekranı bırak
+  closeCamera(); stopEntries?.(); stopEntries = null; current = null; entries = [];
   inSale = true; cart = []; pay = { method: 'Nakit', bank: '' };
+  const st = activeStall();
+  if (st) watchStall(st); else unwatchStall();
   app.innerHTML = `
-    <header class="bar"><button data-act="back" aria-label="Geri">‹</button><div><b>Satış</b><small>${esc(me.device.name)}</small></div></header>
+    <header class="bar"><button data-act="back" aria-label="Geri">‹</button><div><b>Satış</b><small id="salehead"></small></div></header>
     <div id="cam" hidden><video id="video" muted playsinline></video><div class="aim"></div>
       <div class="camtools"><button data-act="zoom" id="btnZoom" hidden>Yakınlaştır</button><button data-act="torch" id="btnTorch" hidden>Işık</button></div></div>
     <p id="camHint" class="muted" hidden>Barkodu kırmızı çizgiye getirin, telefonu sabit tutun. Her okutma sepete 1 adet ekler.</p>
@@ -291,20 +393,34 @@ function openSale() {
     <div id="found"></div>
     <div id="cart"></div>
     <div id="mysales"></div>`;
-  refreshSale();
+  renderSaleHead(); refreshSale();
   stopSales = store.watchMySales(list => { mySales = list; renderMySales(); });
+}
+
+function renderSaleHead() {
+  const el = $('#salehead');
+  if (el) el.textContent = me.device.name + (stall ? ` • Tezgah: ${stall.title}` : ' • açık tezgah listesi yok');
+}
+
+/** Sepetteki satır için uyarı: tezgah listesi varsa ona göre, yoksa dükkan stoğuna göre. */
+function cartNote(i) {
+  if (stall) {
+    if (!stall.taken.has(i.barcode)) return ' • tezgah listesinde yok';
+    return stallLeft(i.barcode) < i.qty ? ` • tezgahta ${num(stallLeft(i.barcode))} görünüyor` : '';
+  }
+  return product(i.barcode).stock < i.qty ? ` • stokta ${num(product(i.barcode).stock)} görünüyor` : '';
 }
 
 function leaveSale() {
   if (cart.length && !confirm('Sepetteki ürünler silinsin mi?')) return;
-  closeCamera(); stopSales?.(); stopSales = null; inSale = false; cart = [];
+  closeCamera(); stopSales?.(); stopSales = null; inSale = false; cart = []; unwatchStall();
   renderCounts();
 }
 
 function saleRow(barcode) {
   const p = product(barcode);
   return `<button class="item" data-act="select" data-barcode="${esc(barcode)}">
-    <span><b>${esc(p.name)}</b><small>${esc(barcode)} • stokta ${num(p.stock)}</small></span><span class="right"><b>${tl(p.price)}</b></span></button>`;
+    <span><b>${esc(p.name)}</b><small>${esc(barcode)} • ${stall ? (stall.taken.has(barcode) ? 'tezgahta ' + num(stallLeft(barcode)) : 'tezgah listesinde yok') : 'stokta ' + num(p.stock)}</small></span><span class="right"><b>${tl(p.price)}</b></span></button>`;
 }
 
 function addToCart(barcode, delta) {
@@ -328,7 +444,7 @@ function refreshSale() {
   if (!cart.length) { el.innerHTML = '<p class="center muted">Sepet boş. Ürün okutun ya da adını yazıp seçin.</p>'; return; }
   const needBank = pay.method !== 'Nakit', banks = catalog.banks ?? [];
   el.innerHTML = cart.map(i => `<div class="cartline">
-      <div class="grow"><b>${esc(i.name)}</b><small>${num(i.qty)} × ${tl(i.price)}${product(i.barcode).stock < i.qty ? ' • stokta ' + num(product(i.barcode).stock) + ' görünüyor' : ''}</small></div>
+      <div class="grow"><b>${esc(i.name)}</b><small>${num(i.qty)} × ${tl(i.price)}${cartNote(i)}</small></div>
       <button data-act="cminus" data-barcode="${esc(i.barcode)}" aria-label="Azalt">−</button><span class="qty">${num(i.qty)}</span><button data-act="cplus" data-barcode="${esc(i.barcode)}" aria-label="Artır">+</button>
       <b class="sum">${tl(lineTotal(i))}</b></div>`).join('')
     + `<div class="total"><span>${num(cart.reduce((n, i) => n + i.qty, 0))} adet ürün</span><b>${tl(cartTotal())}</b></div>
@@ -347,7 +463,7 @@ function renderMySales() {
   const recent = mySales.filter(x => Date.now() - x.at < 48 * 3600e3).sort((a, b) => b.at - a.at).slice(0, 15);
   el.innerHTML = !recent.length ? '' : '<hr><label>Bu telefondan girilen son satışlar</label>' + recent.map(x => `<div class="cartline">
       <div class="grow"><b>${tl(x.total)}</b><small>${esc(x.at.toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' }))} • ${esc(x.summary)}</small></div>
-      <span class="badge ${x.status === 'accepted' ? 'ok' : x.status === 'rejected' ? 'bad' : 'wait'}">${x.status === 'accepted' ? 'Fiş #' + esc(x.receipt) : x.status === 'rejected' ? 'Reddedildi' : 'Onay bekliyor'}</span>
+      <span class="badge ${x.status === 'accepted' ? 'ok' : x.status === 'rejected' ? 'bad' : x.unsent ? 'unsent' : 'wait'}">${x.status === 'accepted' ? 'Fiş #' + esc(x.receipt) : x.status === 'rejected' ? 'Reddedildi' : x.unsent ? 'İnternet bekliyor' : 'Onay bekliyor'}</span>
       ${x.status === 'pending' ? `<button data-act="delsale" data-id="${esc(x.id)}" class="link">Sil</button>` : ''}</div>`).join('');
 }
 
@@ -363,9 +479,10 @@ app.addEventListener('click', async ev => {
       el.disabled = true; await store.register(name);
     } else if (act === 'reload') location.reload();
     else if (act === 'create') {
-      const title = $('#title').value.trim();
-      if (!title) return toast('Sayıma bir ad yazın.');
-      el.disabled = true; await store.createCount(title); toast('Sayım başlatıldı.');
+      const isSt = el.dataset.kind === 'stall', today = new Date().toLocaleDateString('tr-TR');
+      const title = prompt(isSt ? 'Tezgah listesinin adı:' : 'Stok sayımının adı:', (isSt ? 'Tezgah ' : 'Sayım ') + today)?.trim().slice(0, 60);
+      if (!title) return;
+      await store.createCount(title, isSt ? 'stall' : 'stock'); toast(isSt ? 'Tezgah listesi başlatıldı. Açıp götürdüklerinizi okutun.' : 'Sayım başlatıldı.');
     } else if (act === 'open') openCount(el.dataset.id);
     else if (act === 'back') inSale ? leaveSale() : leaveCount();
     else if (act === 'sale') openSale();
@@ -378,9 +495,9 @@ app.addEventListener('click', async ev => {
       if (!cart.length) return;
       if (pay.method !== 'Nakit' && !pay.bank) return toast('Banka seçin.');
       if (!confirm(`${tl(cartTotal())} tutarındaki satış kaydedilsin mi?\n\nÖdeme: ${pay.method}${pay.method === 'Nakit' ? '' : ' – ' + pay.bank}`)) return;
-      store.createSale({ items: cart.map(i => ({ barcode: i.barcode, name: i.name, qty: i.qty, price: i.price })), total: cartTotal(), method: pay.method, bank: pay.method === 'Nakit' ? '' : pay.bank });
+      store.createSale({ items: cart.map(i => ({ barcode: i.barcode, name: i.name, qty: i.qty, price: i.price })), total: cartTotal(), method: pay.method, bank: pay.method === 'Nakit' ? '' : pay.bank, ...(stall ? { stall: stall.id } : {}) });
       cart = []; pay = { method: 'Nakit', bank: '' }; refreshSale();
-      toast('Satış kaydedildi. Panelde onaylanınca fişe dönüşür.');
+      toast(navigator.onLine ? 'Satış kaydedildi. Panelde onaylanınca fişe dönüşür.' : 'Satış telefona kaydedildi. İnternet gelince kendiliğinden gönderilir.');
     } else if (act === 'delsale') { if (confirm('Onay bekleyen bu satış silinsin mi?')) store.deleteSale(el.dataset.id); }
     else if (act === 'camera') await toggleCamera();
     else if (act === 'zoom' && scanner?.zoom) {
@@ -394,7 +511,7 @@ app.addEventListener('click', async ev => {
     else if (act === 'plus') { audio ??= new (window.AudioContext || window.webkitAudioContext)(); setMine(selected, (mine(selected) ?? 0) + 1); beep(true); }
     else if (act === 'minus') setMine(selected, (mine(selected) ?? 0) - 1);
     else if (act === 'setqty') {
-      const answer = prompt('Bu telefonda sayılan adet:', String(mine(selected) ?? 0).replace('.', ','));
+      const answer = prompt(isStall() ? 'Bu telefonla tezgaha götürülen adet:' : 'Bu telefonda sayılan adet:', String(mine(selected) ?? 0).replace('.', ','));
       if (answer === null) return;
       const qty = Number(answer.trim().replace(',', '.'));
       if (!Number.isFinite(qty) || qty < 0 || qty > MAX_QTY) return toast('Geçerli bir adet yazın.');

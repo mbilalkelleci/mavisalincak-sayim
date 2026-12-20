@@ -23,8 +23,9 @@ export function create() {
         ['1001', 'Kolye Zincir İnce', 3], ['1002', 'Küpe Halka Büyük', 9]];
       return { items: new Map(rows.map(([b, n, s], i) => [b, { name: n, stock: s, price: 50 + i * 37.5 }])), updatedAt: new Date(), banks: ['Ziraat', 'Garanti'] };
     },
-    watchCounts: cb => watch(() => cb(read().counts.filter(c => c.status === 'open').map(c => ({ ...c, createdAt: new Date(c.createdAt) })).reverse())),
-    async createCount(title) { const d = read(); d.counts.push({ id: 'c' + Date.now(), title, status: 'open', createdAt: Date.now() }); write(d); },
+    watchCounts: cb => watch(() => cb(read().counts.filter(c => c.status === 'open').map(c => ({ ...c, kind: c.kind === 'stall' ? 'stall' : 'stock', createdAt: new Date(c.createdAt) })).reverse())),
+    async createCount(title, kind) { const d = read(); d.counts.push({ id: 'c' + Date.now(), title, kind, status: 'open', createdAt: Date.now() }); write(d); },
+    watchStallSales: (stallId, cb) => watch(() => cb(read().sales.filter(x => x.stall === stallId).map(x => ({ status: x.status, items: x.items })))),
     watchEntries: (countId, cb) => watch(() => cb(Object.values(read().entries[countId] ?? {}))),
     setEntry(countId, barcode, qty) { const d = read(); (d.entries[countId] ??= {})[`${uid}_${barcode}`] = { uid, device: name(), barcode, qty }; write(d); },
     createSale(sale) { const d = read(); d.sales.push({ ...sale, id: 's' + Date.now(), uid, status: 'pending', at: Date.now() }); write(d); },

@@ -11,6 +11,7 @@
 //   deleteSale(id)                  onay bekleyen kendi satışını siler
 //   watchCounts(cb) → durdur()      cb([{ id, title, status, createdAt }])
 //   createCount(title)
+//   watchStallSales(stallId, cb)  → o tezgah listesinden yapılan satışlar [{ status, items: [{ barcode, qty }] }]
 //   watchEntries(countId, cb) → durdur()   cb([{ uid, device, barcode, qty }])
 //   setEntry(countId, barcode, qty) bu telefonun o ürün için saydığı adet (toplam değil, bu telefonun payı)
 //   removeEntry(countId, barcode)   bu telefonun o ürünle ilgili kaydını siler ("0 saydım" değil, "hiç saymadım")
