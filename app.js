@@ -376,6 +376,47 @@ function leaveCount() {
 const tl = n => Number(n).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ₺';
 const lineTotal = i => Math.round(i.qty * i.price * 100) / 100;
 const cartTotal = () => Math.round(cart.reduce((sum, i) => sum + lineTotal(i), 0) * 100) / 100;
+const MAX_TOTAL = 10000000;
+
+/** Yazılan tutarı sayıya çevirir ("249,90" ya da "249.90"); geçersizse null. */
+function askAmount(question, current) {
+  const text = prompt(question, String(current).replace('.', ','));
+  if (text == null) return null;
+  const n = Number(text.replace(/[₺\s]/g, '').replace(',', '.'));
+  if (text.trim() === '' || !isFinite(n) || n < 0 || n > MAX_TOTAL) { toast('Geçerli bir tutar yazın (ör. 250 ya da 249,90).'); return null; }
+  return Math.round(n * 100) / 100;
+}
+
+/** Bir satırın tutarını değiştirir: adet aynı kalır, birim fiyat tutara göre ayarlanır. */
+function setLineTotal(line, total) { line.price = total / line.qty; }
+
+/** Sepetin toplamını değiştirir: fark ürünlere tutarları oranında dağıtılır, satırların toplamı tam yazılan tutar olur. */
+function setCartTotal(total) {
+  const old = cartTotal(), cents = Math.round(total * 100);
+  const weights = cart.map(i => old > 0 ? lineTotal(i) : i.qty), sum = weights.reduce((a, b) => a + b, 0);
+  const big = weights.indexOf(Math.max(...weights));
+  let given = 0;
+  cart.forEach((line, k) => {
+    if (k === big) return;
+    const share = Math.round(cents * weights[k] / sum);
+    setLineTotal(line, share / 100); given += share;
+  });
+  setLineTotal(cart[big], Math.max(0, cents - given) / 100);
+}
+
+/**
+ * Sepeti kaydedilecek satırlara çevirir. Birim fiyatlar kuruşa yuvarlı olmalıdır (panel öyle okur); tutarı adede
+ * tam bölünmeyen satır ikiye ayrılır: 3 adet 250 ₺ → 2 × 83,33 + 1 × 83,34. Böylece toplam kuruşu kuruşuna tutar.
+ */
+function saleItems() {
+  const items = [];
+  for (const i of cart) {
+    const cents = Math.round(lineTotal(i) * 100), base = Math.floor(cents / i.qty), extra = cents - base * i.qty;
+    if (i.qty - extra > 0) items.push({ barcode: i.barcode, name: i.name, qty: i.qty - extra, price: base / 100 });
+    if (extra > 0) items.push({ barcode: i.barcode, name: i.name, qty: extra, price: (base + 1) / 100 });
+  }
+  return items;
+}
 
 function openSale() {
   // Tezgah ekranından gelindiyse o ekranı bırak
@@ -433,6 +474,9 @@ function addToCart(barcode, delta) {
   refreshSale();
 }
 
+/** Satırın fiyatı ürün listesindeki fiyattan farklı mı (elle değiştirilmiş mi)? */
+const changed = i => Math.abs(i.price - (product(i.barcode)?.price ?? i.price)) > 0.0001;
+
 function saleScanned(barcode) {
   if (!product(barcode)) { beep(false); toast('Bu barkod ürün listesinde yok: ' + barcode); return; }
   addToCart(barcode, 1); beep(true);
@@ -444,10 +488,11 @@ function refreshSale() {
   if (!cart.length) { el.innerHTML = '<p class="center muted">Sepet boş. Ürün okutun ya da adını yazıp seçin.</p>'; return; }
   const needBank = pay.method !== 'Nakit', banks = catalog.banks ?? [];
   el.innerHTML = cart.map(i => `<div class="cartline">
-      <div class="grow"><b>${esc(i.name)}</b><small>${num(i.qty)} × ${tl(i.price)}${cartNote(i)}</small></div>
+      <div class="grow"><b>${esc(i.name)}</b><small>${num(i.qty)} × ${tl(i.price)}${changed(i) ? ` (liste ${tl(product(i.barcode).price)})` : ''}${cartNote(i)}</small></div>
       <button data-act="cminus" data-barcode="${esc(i.barcode)}" aria-label="Azalt">−</button><span class="qty">${num(i.qty)}</span><button data-act="cplus" data-barcode="${esc(i.barcode)}" aria-label="Artır">+</button>
-      <b class="sum">${tl(lineTotal(i))}</b></div>`).join('')
-    + `<div class="total"><span>${num(cart.reduce((n, i) => n + i.qty, 0))} adet ürün</span><b>${tl(cartTotal())}</b></div>
+      <button data-act="linesum" data-barcode="${esc(i.barcode)}" class="sum${changed(i) ? ' changed' : ''}" aria-label="Tutarı değiştir">${tl(lineTotal(i))}</button></div>`).join('')
+    + `<div class="total"><span>${num(cart.reduce((n, i) => n + i.qty, 0))} adet ürün</span><button data-act="carttotal" aria-label="Toplamı değiştir">${tl(cartTotal())}</button></div>
+    <p class="muted hint">Fiyatı değiştirmek için ürünün tutarına ya da toplama dokunun.</p>
     <label>Ödeme</label>
     <div class="row three">${['Nakit', 'Kart', 'Havale'].map(m => `<button data-act="pay" data-method="${m}" class="${pay.method === m ? 'primary' : ''}">${m}</button>`).join('')}</div>
     ${!needBank ? '' : banks.length
@@ -489,13 +534,21 @@ app.addEventListener('click', async ev => {
     else if (act === 'select' && inSale) { $('#q').value = ''; $('#found').innerHTML = ''; addToCart(el.dataset.barcode, 1); }
     else if (act === 'cplus') addToCart(el.dataset.barcode, 1);
     else if (act === 'cminus') addToCart(el.dataset.barcode, -1);
+    else if (act === 'linesum') {
+      const line = cart.find(i => i.barcode === el.dataset.barcode);
+      const total = line && askAmount(`${line.name} (${num(line.qty)} adet) için tutar:`, lineTotal(line));
+      if (total != null && line) { setLineTotal(line, total); refreshSale(); }
+    } else if (act === 'carttotal') {
+      const total = cart.length ? askAmount('Satışın yeni toplamı:', cartTotal()) : null;
+      if (total != null) { setCartTotal(total); refreshSale(); }
+    }
     else if (act === 'clearcart') { if (confirm('Sepet boşaltılsın mı?')) { cart = []; refreshSale(); } }
     else if (act === 'pay') { pay = { method: el.dataset.method, bank: pay.bank }; refreshSale(); }
     else if (act === 'savesale') {
       if (!cart.length) return;
       if (pay.method !== 'Nakit' && !pay.bank) return toast('Banka seçin.');
       if (!confirm(`${tl(cartTotal())} tutarındaki satış kaydedilsin mi?\n\nÖdeme: ${pay.method}${pay.method === 'Nakit' ? '' : ' – ' + pay.bank}`)) return;
-      store.createSale({ items: cart.map(i => ({ barcode: i.barcode, name: i.name, qty: i.qty, price: i.price })), total: cartTotal(), method: pay.method, bank: pay.method === 'Nakit' ? '' : pay.bank, ...(stall ? { stall: stall.id } : {}) });
+      store.createSale({ items: saleItems(), total: cartTotal(), method: pay.method, bank: pay.method === 'Nakit' ? '' : pay.bank, ...(stall ? { stall: stall.id } : {}) });
       cart = []; pay = { method: 'Nakit', bank: '' }; refreshSale();
       toast(navigator.onLine ? 'Satış kaydedildi. Panelde onaylanınca fişe dönüşür.' : 'Satış telefona kaydedildi. İnternet gelince kendiliğinden gönderilir.');
     } else if (act === 'delsale') { if (confirm('Onay bekleyen bu satış silinsin mi?')) store.deleteSale(el.dataset.id); }

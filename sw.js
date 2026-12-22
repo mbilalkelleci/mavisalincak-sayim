@@ -4,7 +4,7 @@
 // eski bir kısmı yeni kalamaz ve açılış internet hızına bağlı olmaz. Yeni sürüm yayınlanınca (CACHE adı değişir)
 // arka planda tamamı yeniden indirilir ve uygulama bir sonraki açılışta yeni haliyle gelir.
 // CACHE adını yayın betiği (sayim-yayinla.ps1) her yayında kendisi değiştirir.
-const CACHE = 'sayim-c73b8bb8082f';
+const CACHE = 'sayim-9c4da777c2d4';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'store.js', 'store-firebase.js', 'scanner.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 const FIREBASE = ['firebase-app.js', 'firebase-auth.js', 'firebase-firestore.js'].map(f => 'https://www.gstatic.com/firebasejs/10.12.2/' + f);
 const LIBS = ['https://www.gstatic.com/firebasejs/', 'https://cdn.jsdelivr.net/npm/'];
